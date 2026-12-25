@@ -1,0 +1,19 @@
+## Interface: 16001
+## AllowLoadGameType: camelot
+## Title: Goblinomics
+## Notes: Player-started scans, price history and manual shopping and selling. /gob
+## Version: 2.2.0
+## OptionalDeps: Auctionator, FojjiCore, FojjiCore_Professions
+## SavedVariables: ForeverGoldLabDB
+
+Items.lua
+History.lua
+Signals.lua
+Rules.lua
+Market.lua
+Scanner.lua
+Trade.lua
+Dashboard.lua
+Export.lua
+Collector.lua
+
