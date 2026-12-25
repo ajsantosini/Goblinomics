@@ -1,5 +1,6 @@
 local _, ns = ...
 local MARKET, COOLDOWN, TIMEOUT = "PvP Alliance", 900, 300
+local CHANGED = "Listings changed during the scan."
 local scan = {phase="idle", message="Open the auction house to scan."}
 local events
 
@@ -47,18 +48,31 @@ local function whole(n)
     return not secret(n) and type(n)=="number" and n>=0 and n<math.huge and n%1==0
 end
 
+local function rememberOrMatch(values, index, value)
+    if values[index]~=nil then return values[index]==value end
+    values[index]=value
+    return true
+end
+
 local function read(job, index)
     local info = {C_AuctionHouse.GetReplicateItemInfo(index)}
-    local id, count, buyout = info[17], info[3], info[10]
-    if not whole(id) or id==0 or not whole(buyout) then return false end
+    local id = whole(info[17]) and info[17]>0 and info[17] or nil
+    local count = whole(info[3]) and info[3]>0 and info[3] or nil
+    local buyout = whole(info[10]) and info[10] or nil
+    local seen=job.seen
+    if not rememberOrMatch(seen.ids,index,id) or not rememberOrMatch(seen.counts,index,count)
+        or not rememberOrMatch(seen.buyouts,index,buyout) then
+        return false,CHANGED
+    end
+    if not id or not buyout then return false end
     if buyout==0 then return true end
-    if not whole(count) or count==0 then return false end
+    if not count then return false end
 
     -- A missing display name does not invalidate the price. Gear with
     -- unresolved identity is excluded by the market's variant checks.
     if secret(info[1]) or type(info[1])~="string" or info[1]=="" then info[1]=nil end
     local cold=not info[1] or (not secret(info[18]) and info[18]==false)
-    if cold and not job.recheck and C_Item and C_Item.RequestLoadItemDataByID
+    if cold and job.pass=="Reading" and C_Item and C_Item.RequestLoadItemDataByID
         and (not C_Item.DoesItemExistByID or C_Item.DoesItemExistByID(id)) then
         if not job.requested[id] then
             job.requested[id]=true
@@ -68,7 +82,11 @@ local function read(job, index)
     end
     local link = C_AuctionHouse.GetReplicateItemLink(index)
     if secret(link) or type(link)~="string" then link=nil end
-    ns.consume(job.rows,{replicateInfo=info,itemLink=link},false,job.sweep)
+    local suffix = link and link:match("item:%d+:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:([^:]*):")
+    if not rememberOrMatch(seen.suffixes,index,suffix) then return false,CHANGED end
+    if job.pass~="Verifying" then
+        ns.consume(job.rows,{replicateInfo=info,itemLink=link},false,job.sweep)
+    end
     return true
 end
 
@@ -85,14 +103,18 @@ local function batch(job)
     if time()-job.sweep.at >= TIMEOUT then return ns.cancelScan("Scan timed out.") end
     local total = C_AuctionHouse.GetNumReplicateItems()
     if not whole(total) or total==0 then return ns.cancelScan("No listings received.") end
-    if job.total and total~=job.total then return ns.cancelScan("Listings changed during the scan.") end
+    if job.total and total~=job.total then return ns.cancelScan(CHANGED) end
     job.total=total
-    local limit = job.recheck and #job.missing or total
+    local limit = total
+    if job.pass=="Checking" then limit=#job.missing end
+    if job.pass=="Verifying" then limit=job.verifyThrough end
     local start = debugprofilestop and debugprofilestop()
     for i=job.cursor, math.min(job.cursor+249,limit) do
-        local index = job.recheck and job.missing[i] or i-1
-        if not read(job,index) then
-            if job.recheck then return ns.cancelScan("Incomplete listings. Kept prior prices.") end
+        local index = job.pass=="Checking" and job.missing[i] or i-1
+        local ok,problem=read(job,index)
+        if problem then return ns.cancelScan(problem) end
+        if not ok then
+            if job.pass~="Reading" then return ns.cancelScan("Incomplete listings. Kept prior prices.") end
             job.missing[#job.missing+1]=index
         end
         job.cursor=i+1
@@ -100,14 +122,17 @@ local function batch(job)
     end
     local delay=0
     if job.cursor<=limit then
-        job.message=string.format("%s %d / %d",job.recheck and "Checking" or "Reading",job.cursor-1,limit)
-    elseif not job.recheck and #job.missing>0 then
-        -- Re-read unfilled positions in the same local response once.
-        job.recheck,job.cursor,delay=true,1,1
+        job.message=string.format("%s %d / %d",job.pass,job.cursor-1,limit)
+    elseif job.pass=="Reading" and #job.missing>0 then
+        job.pass,job.cursor,delay="Checking",1,1
         job.message="Waiting for missing listings."
+    elseif job.verifyThrough and job.pass~="Verifying" then
+        job.pass,job.cursor="Verifying",1
+        job.message="Verifying listings."
     else
         if #job.sweep.ids==0 then return ns.cancelScan("No usable buyouts received.") end
         job.phase="evaluating"
+        job.seen=nil
         local accepted, message = ns.commitScan(job.sweep,job.rows,function(ok,reason)
             if job~=scan then return end
             if not ok then return ns.cancelScan(reason) end
@@ -122,7 +147,8 @@ end
 
 local function onReply()
     if scan.phase=="reading" then
-        ns.cancelScan("New auction data arrived while reading.")
+        scan.verifyThrough=scan.pass=="Reading" and scan.cursor-1 or scan.total
+        if scan.pass=="Verifying" then scan.cursor=1 end
     elseif scan.phase=="waiting" then
         scan.phase="reading"
         guarded(scan,batch)
@@ -153,7 +179,8 @@ local function start()
     local sweep=ns.beginMarket(MARKET,false,stamp)
     sweep.native,sweep.message=true,"Waiting for listings."
     scan={phase="waiting",message=sweep.message,sweep=sweep,token=token,
-        cursor=1,rows={},missing={},requested={}}
+        pass="Reading",cursor=1,rows={},missing={},requested={},
+        seen={ids={},counts={},buyouts={},suffixes={}}}
     -- A timeout must not retain the full result or cancel a later scan.
     C_Timer.After(TIMEOUT,function()
         if scan.token==token then ns.cancelScan("Scan timed out. Kept prior prices.") end
