@@ -4,7 +4,7 @@ Goblinomics is a World of Warcraft Forever addon for comparing auction prices, f
 
 ## Install
 
-1. Download `goblinomics-v2.2.1.zip` from [Releases](https://github.com/ajsantosini/Goblinomics/releases).
+1. Download `goblinomics-v2.2.2.zip` from [Releases](https://github.com/ajsantosini/Goblinomics/releases).
 2. Extract the **ForeverGoldLab** folder into `_forever_/Interface/AddOns/`. Check that `ForeverGoldLab/ForeverGoldLab.toc` sits directly inside the AddOns directory.
 3. Start the client and enable **Goblinomics**. When upgrading an existing installation, keep the same folder name so WoW retains your history. Use `/reload` after replacing the files.
 

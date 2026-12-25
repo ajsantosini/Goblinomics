@@ -1,6 +1,6 @@
 local _, ns = ...
 local MARKET, COOLDOWN, TIMEOUT = "PvP Alliance", 900, 300
-local CHANGED = "Listings changed during the scan."
+local SETTLE_SECONDS = 1
 local scan = {phase="idle", message="Open the auction house to scan."}
 local events
 
@@ -48,10 +48,19 @@ local function whole(n)
     return not secret(n) and type(n)=="number" and n>=0 and n<math.huge and n%1==0
 end
 
-local function rememberOrMatch(values, index, value)
-    if values[index]~=nil then return values[index]==value end
+local function rememberOrMatch(values, index, value, field)
+    if values[index]~=nil and values[index]~=value then
+        return field..(value==nil and " unavailable" or " changed")
+    end
     values[index]=value
-    return true
+end
+
+local function rejectListings(job, reason)
+    local message=string.format("%s (%s, %d %s). Kept prior prices.",reason,
+        job.phase=="waiting" and "waiting" or job.pass:lower(),
+        job.updates,job.updates==1 and "update" or "updates")
+    ForeverGoldLabDB.lastListingWarning=message
+    ns.cancelScan(message)
 end
 
 local function read(job, index)
@@ -60,10 +69,10 @@ local function read(job, index)
     local count = whole(info[3]) and info[3]>0 and info[3] or nil
     local buyout = whole(info[10]) and info[10] or nil
     local seen=job.seen
-    if not rememberOrMatch(seen.ids,index,id) or not rememberOrMatch(seen.counts,index,count)
-        or not rememberOrMatch(seen.buyouts,index,buyout) then
-        return false,CHANGED
-    end
+    local issue=rememberOrMatch(seen.ids,index,id,"Item")
+        or rememberOrMatch(seen.counts,index,count,"Quantity")
+        or rememberOrMatch(seen.buyouts,index,buyout,"Buyout")
+    if issue then return false,issue end
     if not id or not buyout then return false end
     if buyout==0 then return true end
     if not count then return false end
@@ -83,7 +92,9 @@ local function read(job, index)
     local link = C_AuctionHouse.GetReplicateItemLink(index)
     if secret(link) or type(link)~="string" then link=nil end
     local suffix = link and link:match("item:%d+:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:([^:]*):")
-    if not rememberOrMatch(seen.suffixes,index,suffix) then return false,CHANGED end
+    if suffix=="" then suffix="0" end
+    issue=rememberOrMatch(seen.suffixes,index,suffix,"Variant")
+    if issue then return false,issue end
     if job.pass~="Verifying" then
         ns.consume(job.rows,{replicateInfo=info,itemLink=link},false,job.sweep)
     end
@@ -102,9 +113,20 @@ local function batch(job)
     if not ns.isCurrent(job.sweep) then return ns.cancelScan("Another scan replaced this one.") end
     if time()-job.sweep.at >= TIMEOUT then return ns.cancelScan("Scan timed out.") end
     local total = C_AuctionHouse.GetNumReplicateItems()
-    if not whole(total) or total==0 then return ns.cancelScan("No listings received.") end
-    if job.total and total~=job.total then return ns.cancelScan(CHANGED) end
-    job.total=total
+    if not whole(total) then return rejectListings(job,"Listing count unavailable") end
+    if job.total and (total<job.total or (job.phase=="reading" and total~=job.total)) then
+        return rejectListings(job,string.format("Listing count changed from %d to %d",job.total,total))
+    end
+    if job.phase=="waiting" then
+        if job.total~=total or job.sampledUpdates~=job.updates then
+            job.total,job.sampledUpdates=total,job.updates
+            job.sweep.message="Waiting for listings to settle."
+            C_Timer.After(SETTLE_SECONDS,function() guarded(job,batch) end)
+            return
+        end
+        if total==0 then return rejectListings(job,"No listings received") end
+        job.phase="reading"
+    end
     local limit = total
     if job.pass=="Checking" then limit=#job.missing end
     if job.pass=="Verifying" then limit=job.verifyThrough end
@@ -112,9 +134,10 @@ local function batch(job)
     for i=job.cursor, math.min(job.cursor+249,limit) do
         local index = job.pass=="Checking" and job.missing[i] or i-1
         local ok,problem=read(job,index)
-        if problem then return ns.cancelScan(problem) end
         if not ok then
-            if job.pass~="Reading" then return ns.cancelScan("Incomplete listings. Kept prior prices.") end
+            if problem or job.pass~="Reading" then
+                return rejectListings(job,(problem or "Incomplete listing").." at row "..(index+1))
+            end
             job.missing[#job.missing+1]=index
         end
         job.cursor=i+1
@@ -146,11 +169,12 @@ local function batch(job)
 end
 
 local function onReply()
+    if scan.phase~="reading" and scan.phase~="waiting" then return end
+    scan.updates=scan.updates+1
     if scan.phase=="reading" then
         scan.verifyThrough=scan.pass=="Reading" and scan.cursor-1 or scan.total
         if scan.pass=="Verifying" then scan.cursor=1 end
-    elseif scan.phase=="waiting" then
-        scan.phase="reading"
+    elseif scan.updates==1 then
         guarded(scan,batch)
     end
 end
@@ -179,13 +203,14 @@ local function start()
     local sweep=ns.beginMarket(MARKET,false,stamp)
     sweep.native,sweep.message=true,"Waiting for listings."
     scan={phase="waiting",message=sweep.message,sweep=sweep,token=token,
-        pass="Reading",cursor=1,rows={},missing={},requested={},
+        pass="Reading",cursor=1,updates=0,rows={},missing={},requested={},
         seen={ids={},counts={},buyouts={},suffixes={}}}
     -- A timeout must not retain the full result or cancel a later scan.
     C_Timer.After(TIMEOUT,function()
         if scan.token==token then ns.cancelScan("Scan timed out. Kept prior prices.") end
     end)
     ForeverGoldLabDB.lastNativeScan=stamp
+    ForeverGoldLabDB.lastListingWarning=nil
     if C_AuctionHouse.ReplicateItems()==false then ns.cancelScan("Auction house declined the scan.") end
     return scan.phase~="failed",scan.message
 end

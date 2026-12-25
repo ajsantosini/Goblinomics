@@ -2,7 +2,7 @@
 ## AllowLoadGameType: camelot
 ## Title: Goblinomics
 ## Notes: Player-started scans, price history and manual shopping and selling. /gob
-## Version: 2.2.1
+## Version: 2.2.2
 ## OptionalDeps: Auctionator, FojjiCore, FojjiCore_Professions
 ## SavedVariables: ForeverGoldLabDB
 

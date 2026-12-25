@@ -158,6 +158,9 @@ local function status(msg)
     local phase,message,left=ns.scanStatus()
     print("Native scan | "..(marketKey() or "unconfirmed market").." | "..phase.." | "..message..
         (left>0 and string.format(" | %d:%02d cooldown",math.floor(left/60),left%60) or ""))
+    if phase=="idle" and ForeverGoldLabDB.lastListingWarning then
+        print("Previous scan | "..ForeverGoldLabDB.lastListingWarning)
+    end
     if lastError then print("Last warning: " .. lastError) end
     for key, market in pairs(ForeverGoldLabDB.markets) do
         print(key .. " | " .. count(market.daily) .. " daily records")
