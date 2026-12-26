@@ -165,6 +165,10 @@ local function craft(s,output,recipe)
     s.results[#s.results+1]=r
 end
 
+function ns.variantWarning(s)
+    return string.format("Skipped %d %s (variant unavailable).",s.skipped,s.skipped==1 and "item" or "items")
+end
+
 local function publish(s)
     for output,recipe in pairs(conversions) do
         if not pcall(craft,s,output,recipe) then s.errors=s.errors+1 end
@@ -186,9 +190,12 @@ local function publish(s)
         end
     end
     s.message=string.format("%d items  /  %d leads  /  %d uncached  /  %d unreadable",
-        #s.ids,#s.results,s.missing,s.errors)
+        #s.ids-(s.skipped or 0),#s.results,s.missing,s.errors)
     s.ready=true
-    if s.native then print("Goblinomics: "..s.message..". Use /gob buy or /gob sell.") end
+    if s.native then
+        local warning=s.skipped and ns.variantWarning(s).." " or ""
+        print("Goblinomics: "..s.message..". "..warning.."Use /gob buy or /gob sell.")
+    end
     s.quotes,s.ids,s.history,s.suffixes=nil,nil,nil,nil
 end
 
@@ -236,7 +243,7 @@ function ns.finishMarket(s,done)
                     if done then done(true) end
                     return
                 end
-                if not pcall(score,s,id) then s.errors=s.errors+1 end
+                if s.quotes[id] and not pcall(score,s,id) then s.errors=s.errors+1 end
                 cursor=cursor+1
                 if start and debugprofilestop()-start>=2 then break end
             end

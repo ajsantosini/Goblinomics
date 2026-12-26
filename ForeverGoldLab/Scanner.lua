@@ -58,7 +58,7 @@ end
 local function rejectListings(job, reason)
     local message=string.format("%s (%s, %d %s). Kept prior prices.",reason,
         job.phase=="waiting" and "waiting" or job.pass:lower(),
-        job.updates,job.updates==1 and "update" or "updates")
+        job.updates,job.updates==1 and "notification" or "notifications")
     ForeverGoldLabDB.lastListingWarning=message
     ns.cancelScan(message)
 end
@@ -93,9 +93,22 @@ local function read(job, index)
     if secret(link) or type(link)~="string" then link=nil end
     local suffix = link and link:match("item:%d+:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:([^:]*):")
     if suffix=="" then suffix="0" end
+    if not suffix and seen.suffixes[index] then
+        -- Keep the original suffix for comparison. Re-read only the affected
+        -- rows once from this result, without requesting another scan.
+        if not job.retried then
+            job.lost[#job.lost+1]=index
+        elseif job.sweep.quotes[id] then
+            -- All stacks share an aggregate. Dropping just one could invent
+            -- a higher minimum or give a craft the wrong quantity.
+            job.sweep.quotes[id],job.rows[id]=nil,nil
+            job.sweep.skipped=(job.sweep.skipped or 0)+1
+        end
+        return true
+    end
     issue=rememberOrMatch(seen.suffixes,index,suffix,"Variant")
     if issue then return false,issue end
-    if job.pass~="Verifying" then
+    if job.pass=="Reading" or job.pass=="Checking" then
         ns.consume(job.rows,{replicateInfo=info,itemLink=link},false,job.sweep)
     end
     return true
@@ -127,12 +140,14 @@ local function batch(job)
         if total==0 then return rejectListings(job,"No listings received") end
         job.phase="reading"
     end
-    local limit = total
-    if job.pass=="Checking" then limit=#job.missing end
+    local subset
+    if job.pass=="Checking" then subset=job.missing end
+    if job.pass=="Rechecking" then subset=job.lost end
+    local limit = subset and #subset or total
     if job.pass=="Verifying" then limit=job.verifyThrough end
     local start = debugprofilestop and debugprofilestop()
     for i=job.cursor, math.min(job.cursor+249,limit) do
-        local index = job.pass=="Checking" and job.missing[i] or i-1
+        local index = subset and subset[i] or i-1
         local ok,problem=read(job,index)
         if not ok then
             if problem or job.pass~="Reading" then
@@ -149,17 +164,26 @@ local function batch(job)
     elseif job.pass=="Reading" and #job.missing>0 then
         job.pass,job.cursor,delay="Checking",1,1
         job.message="Waiting for missing listings."
-    elseif job.verifyThrough and job.pass~="Verifying" then
+    elseif job.verifyThrough and (job.pass=="Reading" or job.pass=="Checking") then
         job.pass,job.cursor="Verifying",1
         job.message="Verifying listings."
+    elseif job.pass=="Verifying" and #job.lost>0 then
+        job.pass,job.cursor,job.retried,delay="Rechecking",1,true,SETTLE_SECONDS
+        job.message="Rechecking missing item variants."
     else
         if #job.sweep.ids==0 then return ns.cancelScan("No usable buyouts received.") end
+        if not next(job.sweep.quotes) then return rejectListings(job,"No verified variants remain") end
         job.phase="evaluating"
-        job.seen=nil
+        job.seen,job.lost=nil,nil
         local accepted, message = ns.commitScan(job.sweep,job.rows,function(ok,reason)
             if job~=scan then return end
             if not ok then return ns.cancelScan(reason) end
-            scan={phase="complete",message=string.format("Read %d listings.",total)}
+            local result=string.format("Read %d listings.",total)
+            if job.sweep.skipped then
+                result=result.." "..ns.variantWarning(job.sweep)
+                ForeverGoldLabDB.lastListingWarning=result
+            end
+            scan={phase="complete",message=result}
         end)
         if accepted==false then return ns.cancelScan(message or "Could not save scan.") end
         return
@@ -173,7 +197,10 @@ local function onReply()
     scan.updates=scan.updates+1
     if scan.phase=="reading" then
         scan.verifyThrough=scan.pass=="Reading" and scan.cursor-1 or scan.total
-        if scan.pass=="Verifying" then scan.cursor=1 end
+        if scan.pass=="Verifying" or scan.pass=="Rechecking" then
+            scan.pass,scan.cursor="Verifying",1
+            if #scan.lost>0 then scan.lost={} end
+        end
     elseif scan.updates==1 then
         guarded(scan,batch)
     end
@@ -203,7 +230,7 @@ local function start()
     local sweep=ns.beginMarket(MARKET,false,stamp)
     sweep.native,sweep.message=true,"Waiting for listings."
     scan={phase="waiting",message=sweep.message,sweep=sweep,token=token,
-        pass="Reading",cursor=1,updates=0,rows={},missing={},requested={},
+        pass="Reading",cursor=1,updates=0,rows={},missing={},lost={},requested={},
         seen={ids={},counts={},buyouts={},suffixes={}}}
     -- A timeout must not retain the full result or cancel a later scan.
     C_Timer.After(TIMEOUT,function()
