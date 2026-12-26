@@ -1,21 +1,57 @@
 local _, ns = ...
 local DAY, PATCH = 86400, 1797552000
-local current
+local current,overlay
+local checkedAt={}
 local function valid(n)
     return type(n)=="number" and n>0 and n<math.huge
 end
 
 function ns.invalidateMarket(message)
+    overlay=nil
     current={message=message}
 end
 
 function ns.beginMarket(key,summary,stamp)
+    overlay=nil
     current={key=key,summary=summary,at=stamp,quotes={},ids={},message="Reading auction results"}
     return current
 end
 
 function ns.isCurrent(sweep)
     return current==sweep
+end
+
+function ns.marketPending()
+    return current and current.key and not current.ready
+end
+
+function ns.quoteRetired(key,id,stamp)
+    local checks=checkedAt[key]
+    return checks and checks[id] and stamp<=checks[id]
+end
+
+function ns.retireQuote(key,id,stamp)
+    checkedAt[key]=checkedAt[key] or {}
+    checkedAt[key][id]=stamp
+    overlay=nil
+    local s=current
+    if not s or s.key~=key or not s.ready or s.at>stamp then return end
+    local book=s.book
+    if book and book.quotes[id] then
+        local fresh={key=key,at=book.at,quotes={},ids={},caps={}}
+        for _,other in ipairs(book.ids) do
+            if other~=id then
+                fresh.ids[#fresh.ids+1]=other
+                fresh.quotes[other]=book.quotes[other]
+            end
+        end
+        s.book=fresh
+    end
+    for i=#s.results,1,-1 do
+        local r=s.results[i]
+        if r.id==id or r.input==id then table.remove(s.results,i) end
+    end
+    s.message=string.format("%d leads remaining  /  Checked items move to Watchlist.",#s.results)
 end
 
 -- Aggregate all buyouts once. Do not retain raw auctions, sellers or links.
@@ -145,6 +181,7 @@ local conversions={
 }
 local function craft(s,output,recipe)
     local input,n=recipe[1],recipe[2]
+    if s.book and (not s.book.quotes[input] or not s.book.quotes[output]) then return end
     local raw,finished=s.quotes[input],s.quotes[output]
     if not raw or not finished or (raw.depth or raw.qty)<n then return end
     local cost=raw.min*n
@@ -181,13 +218,6 @@ local function publish(s)
     end)
     if s.native then
         ns.publishNative(s)
-    end
-    if s.book then
-        local cash=GetMoney and GetMoney()
-        if issecretvalue and issecretvalue(cash) then cash=nil end
-        for _,row in ipairs(ns.signals(ForeverGoldLabDB.markets,s.key,time(),cash)) do
-            if row.state=="Buy" then s.book.caps[row.id]=row.cap end
-        end
     end
     s.message=string.format("%d items  /  %d leads  /  %d uncached  /  %d unreadable",
         #s.ids-(s.skipped or 0),#s.results,s.missing,s.errors)
@@ -239,6 +269,9 @@ function ns.finishMarket(s,done)
                     if s.native and not next(s.snapshot.items) then
                         return fail("No eligible items loaded. Kept prior prices.")
                     end
+                    if s.native and not ns.confirmListingCount(s) then
+                        return fail("Could not confirm listings. Kept prior prices.")
+                    end
                     publish(s)
                     if done then done(true) end
                     return
@@ -258,14 +291,42 @@ function ns.finishMarket(s,done)
     return true
 end
 
-function ns.tradeBook()
-    if not ns.auctionOpen() then return nil,"Open the auction house to trade." end
+local function scanBook()
     local s=current
     if not s or not s.key or s.key~=ns.marketKey() then return nil,"Scan the auction house first." end
     if time()<s.at or time()-s.at>900 then return nil,"Prices expired. Run a new scan." end
     if not s.ready then return nil,s.message end
-    if not s.book or #s.book.ids==0 then return nil,"Use Scan AH for listing quantities." end
+    if not s.book or #s.book.ids==0 then return nil,"Verify a watchlist item or use Scan AH for listing quantities." end
     return s.book
+end
+
+function ns.tradeBook()
+    if not ns.auctionOpen() then return nil,"Open the auction house to trade." end
+    local base,reason=scanBook()
+    local check=ns.verification()
+    if not check or check.phase~="verified" then
+        overlay=nil
+        return base,reason
+    end
+    local cash=GetMoney and GetMoney()
+    if issecretvalue and issecretvalue(cash) then cash=nil end
+    if overlay and overlay.id==check.id and overlay.checkedAt==check.at
+        and overlay.base==base and overlay.cash==cash then return overlay end
+    local row=ns.verifiedSignal(ForeverGoldLabDB.markets,ns.marketKey(),time(),cash)
+    if not row then return base,reason end
+    local id,q=row.id,check.row
+    local quotes={[id]={name=row.name,min=q.min,levels=q.levels,qty=q.qty,stack=q.stack,verified=row.at}}
+    if base then setmetatable(quotes,{__index=base.quotes}) end
+    local ids=base and base.ids or {}
+    if not base or not base.quotes[id] then
+        ids={id}
+        if base then for _,other in ipairs(base.ids) do ids[#ids+1]=other end end
+    end
+    local caps={}
+    if row.state=="Buy" then caps[id]=row.cap end
+    overlay={id=id,checkedAt=check.at,base=base,cash=cash,quotes=quotes,ids=ids,
+        caps=caps,key=check.key,at=base and base.at or check.at}
+    return overlay
 end
 
 function ns.marketLeads(key,now)

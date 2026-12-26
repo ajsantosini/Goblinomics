@@ -40,7 +40,8 @@ end
 local function renderScanButton(scan)
     local phase,msg,left=ns.scanStatus()
     local active=phase=="waiting" or phase=="reading" or phase=="evaluating"
-    local available=ns.auctionOpen() and not active and left==0
+    local check=ns.verification()
+    local available=ns.auctionOpen() and not active and left==0 and not (check and check.phase=="waiting")
     scan:SetEnabled(available)
     scan:SetAlpha(available and 1 or 0.6)
     scan.bg:SetColorTexture(unpack(available and ready or slate))
@@ -289,7 +290,7 @@ local function build(getMarket)
         reason:SetText((discovery and balance and balance<r.price and "Over budget. " or "")..r.reason)
         reason:SetTextColor(unpack(colors[r.state]))
         local values={coin(r.reference),coin(r.cap),coin(r.profit),r.qty or "-",r.units or "-",
-            coin(r.units and r.price and math.ceil(r.units*r.price))}
+            coin(r.units and r.price and r.units*r.price)}
         if discovery then
             local craft=r.category=="Craft"
             labels[1]:SetText(r.category=="Disenchant" and "Expected mats" or "Resale estimate")
@@ -321,11 +322,21 @@ local function build(getMarket)
     local guidance=text(f,18,525,944,21,"",gold)
     local normalNote="15% target return   /   5% AH cut + 5% cushion   /   5% of cash per item   /   Prices are estimates. Verify each listing manually."
     local note=text(f,18,546,944,19,normalNote,dim,"GameFontHighlightSmall")
-    local picked,notice,untilTime
-    local status=text(f,150,573,446,30,"",dim,"GameFontHighlightSmall")
+    local picked,notice,untilTime,lastCheck
+    local status=text(f,146,573,339,30,"",dim,"GameFontHighlightSmall")
     local scan=button(f,18,573,118,30,"Scan AH",function()
         local ok,msg=ns.requestScan()
         notice,untilTime=not ok and msg or nil,time()+5
+        update()
+    end)
+    local verify=button(f,494,573,103,30,"Verify",function()
+        local id=picked.input or picked.id
+        local ok,msg=ns.requestVerification(id)
+        notice,untilTime=not ok and msg or nil,time()+5
+        if ok then
+            changeMode(false)
+            search:SetText(tostring(id))
+        end
         update()
     end)
     local browse=button(f,606,573,108,30,"Browse all",function() ns.showTrade(nil,"buy") end)
@@ -333,6 +344,10 @@ local function build(getMarket)
     local sell=button(f,847,573,115,30,"Plan sale",function() ns.showTrade(picked.id,"sell") end)
     local function actions()
         local phase,msg,active=renderScanButton(scan)
+        local check=ns.verification()
+        local waiting=check and check.phase=="waiting"
+        local id=picked and (picked.input or picked.id)
+        verify.caption:SetText(waiting and "Checking..." or picked and picked.input and "Verify input" or "Verify")
         local book,reason=ns.tradeBook()
         local eligible=book and picked and book.quotes[picked.id]~=nil or false
         buy.caption:SetText(picked and picked.input and "Buy inputs" or "Plan buy")
@@ -340,11 +355,18 @@ local function build(getMarket)
             b:SetEnabled(enabled)
             b:SetAlpha(enabled and 1 or 0.45)
         end
+        local canVerify=id and ns.items[id] and ns.auctionOpen() and not active and not waiting or false
+        enable(verify,canVerify)
+        verify.bg:SetColorTexture(unpack(canVerify and picked.state=="Check" and ready or slate))
         enable(browse,book~=nil)
         enable(buy,eligible and book.quotes[picked.input or picked.id]~=nil)
         enable(sell,eligible)
         if notice and time()<untilTime then status:SetText(notice)
         elseif not ns.auctionOpen() then status:SetText("Open the auction house to scan or plan a trade.")
+        elseif check and check.id==id then
+            if check.phase=="verified" then
+                status:SetText("Item checked   /   "..(60-(time()-check.at)).."s left   /   Confirm in the AH.")
+            else status:SetText(check.message) end
         elseif active or (phase=="failed" and not book) then status:SetText(msg)
         elseif book then
             status:SetText(#book.ids.." items priced   /   "..(eligible and "Plan a trade for the selected item." or "Select a listed item or browse all."))
@@ -402,6 +424,7 @@ local function build(getMarket)
     end
     update=function()
         local now,key,cash=time(),getMarket(),GetMoney()
+        lastCheck=ns.verification()
         if issecretvalue and issecretvalue(cash) then cash=nil end
         balance=cash
         wallet:SetText("On hand   " .. coin(cash))
@@ -425,7 +448,7 @@ local function build(getMarket)
             guidance:SetText(ns.auctionOpen() and "Choose Scan AH when ready. Quotes expire after 15 minutes." or
                 "Open the auction house, then choose Scan AH. Quotes expire after 15 minutes.")
         elseif days<3 then guidance:SetText("Building history. Each item needs three completed market days since Dec 18 before it can qualify.")
-        else guidance:SetText("Check means verify the available quantity. Buy shows a limit for this snapshot. Recheck prices before spending.") end
+        else guidance:SetText("Select an item and choose Verify. Only a complete item check can show Buy. Confirm prices and stacks in the AH.") end
         render()
     end
     changeMode=function(on)
@@ -457,8 +480,14 @@ local function build(getMarket)
     local elapsed,tick=0,0
     f:SetScript("OnUpdate",function(_,dt)
         elapsed,tick=elapsed+dt,tick+dt
-        if elapsed>=5 then elapsed,tick=0,0 update()
-        elseif tick>=1 then tick=0 actions() end
+        if tick<1 then return end
+        tick=0
+        local check=ns.verification()
+        if elapsed>=5 or (lastCheck and lastCheck.phase)~=(check and check.phase)
+            or (check and (check.at~=lastCheck.at or check.id~=lastCheck.id)) then
+            elapsed=0
+            update()
+        else actions() end
     end)
     f:SetScript("OnShow",function()
         f:SetScale(math.min(1,(UIParent:GetWidth()-20)/W,(UIParent:GetHeight()-20)/H))

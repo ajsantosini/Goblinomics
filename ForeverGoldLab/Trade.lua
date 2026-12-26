@@ -97,6 +97,7 @@ local function estimate(q,n,limit,owned,asking)
         local net=math.floor(gross*95/100)
         return {price=price,total=net},"Gross "..coin(gross).."   /   Est. 5% fee "..coin(gross-net).."   /   Before deposits"
     end
+    if q.stack and n%q.stack~=0 then return nil,"Use whole stacks of "..q.stack.." units." end
     local left,spent,last=n,0.0
     for i=1,math.min(5,#(q.levels or {})) do
         local tier=q.levels[i]
@@ -106,6 +107,7 @@ local function estimate(q,n,limit,owned,asking)
         last=tier[1]
         if left==0 then break end
     end
+    if q.stack then spent=math.floor(spent+0.5) end
     if left>0 then return nil,"Only "..(n-left).." units priced in these tiers. Reduce the quantity." end
     if limit and last>limit then return nil,"Above the unit price cap at "..coin(last)..". Reduce the quantity.",spent end
     local money=readCount(GetMoney)
@@ -229,7 +231,7 @@ local function build()
             selling and "Unit ask" or "Up to",coin(plan.price),selling and "Est. net" or "Est. cost",coin(plan.total)))
         directions:SetText(selling and "Open Sell. Drag the item from your bags. Verify the unit price, quantity, deposit and duration before posting." or
             "Copy the name with Ctrl+C. Paste it in Buy and search. Check each stack, unit price and final total before confirming.")
-        tip:SetText("Scan estimate   /   #"..id)
+        tip:SetText((book.quotes[id].verified and "Item check" or "Scan estimate").."   /   #"..id)
     end
     refresh=function()
         if not book or not id then return end
@@ -316,7 +318,7 @@ local function build()
         end
         note:SetText(units>0 and "Up to five tiers. Through and total are cumulative. Prices round up to copper." or
             "Quantity at this price is unknown. Run a listing scan.")
-        qty:SetText("1")
+        qty:SetText(tostring(side=="buy" and q.stack or 1))
         setAsk(q.min)
         refresh()
     end
@@ -355,6 +357,9 @@ local function build()
         end
         if not wanted and matches[1] then selected=matches[1].id end
         selectItem(selected)
+        if wanted and not selected and book and ns.quoteRetired and ns.quoteRetired(book.key,wanted,book.at) then
+            empty:SetText("Price changed or expired. Verify "..ns.items[wanted].." again in the dashboard.")
+        end
     end
     search:SetScript("OnTextChanged",function(self,user)
         hint:SetShown(self:GetText()=="")
@@ -385,7 +390,9 @@ local function build()
             empty:SetText(reason or "Open the auction house and run a fresh scan.")
             return false
         end
-        stamp:SetText(book.key.."    /    Scan "..math.floor((time()-book.at)/60).."m ago")
+        local at=id and book.quotes[id].verified
+        stamp:SetText(book.key.."    /    "..(at and "Verified "..(time()-at).."s ago" or
+            "Scan "..math.floor((time()-book.at)/60).."m ago"))
         if not changed and not open then refresh() end
         return not changed
     end

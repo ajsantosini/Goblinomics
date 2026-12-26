@@ -1,6 +1,6 @@
 local _, ns = ...
 local MARKET, COOLDOWN, TIMEOUT = "PvP Alliance", 900, 300
-local SETTLE_SECONDS = 1
+local SETTLE_SECONDS, MAX_PASSES = 1, 3
 local scan = {phase="idle", message="Open the auction house to scan."}
 local events
 
@@ -41,7 +41,7 @@ local function unavailable()
     if not ns.auctionOpen() then return "Open the auction house first." end
     if InCombatLockdown and InCombatLockdown() then return "Cannot scan in combat." end
     if ns.nativeMarket() ~= MARKET or ns.marketKey() ~= MARKET then return "Scan requires US PvP Alliance." end
-    if ns.blockedByOtherScan() then return "Another auction scan is active." end
+    if ns.blockedByOtherScan() then return "Another auction scan is pending or active." end
 end
 
 local function whole(n)
@@ -57,7 +57,7 @@ end
 
 local function rejectListings(job, reason)
     local message=string.format("%s (%s, %d %s). Kept prior prices.",reason,
-        job.phase=="waiting" and "waiting" or job.pass:lower(),
+        job.phase=="reading" and job.pass:lower() or job.phase,
         job.updates,job.updates==1 and "notification" or "notifications")
     ForeverGoldLabDB.lastListingWarning=message
     ns.cancelScan(message)
@@ -131,8 +131,8 @@ local function batch(job)
         return rejectListings(job,string.format("Listing count changed from %d to %d",job.total,total))
     end
     if job.phase=="waiting" then
-        if job.total~=total or job.sampledUpdates~=job.updates then
-            job.total,job.sampledUpdates=total,job.updates
+        if job.total~=total then
+            job.total=total
             job.sweep.message="Waiting for listings to settle."
             C_Timer.After(SETTLE_SECONDS,function() guarded(job,batch) end)
             return
@@ -145,6 +145,7 @@ local function batch(job)
     if job.pass=="Rechecking" then subset=job.lost end
     local limit = subset and #subset or total
     if job.pass=="Verifying" then limit=job.verifyThrough end
+    if job.pass=="Settling" then limit=0 end
     local start = debugprofilestop and debugprofilestop()
     for i=job.cursor, math.min(job.cursor+249,limit) do
         local index = subset and subset[i] or i-1
@@ -164,19 +165,27 @@ local function batch(job)
     elseif job.pass=="Reading" and #job.missing>0 then
         job.pass,job.cursor,delay="Checking",1,1
         job.message="Waiting for missing listings."
-    elseif job.verifyThrough and (job.pass=="Reading" or job.pass=="Checking") then
-        job.pass,job.cursor="Verifying",1
-        job.message="Verifying listings."
     elseif job.pass=="Verifying" and #job.lost>0 then
         job.pass,job.cursor,job.retried,delay="Rechecking",1,true,SETTLE_SECONDS
         job.message="Rechecking missing item variants."
+    elseif job.pass=="Settling" and job.sampled~=job.updates then
+        job.sampled,delay=job.updates,SETTLE_SECONDS
+        job.message="Waiting for listing updates to finish."
+    elseif job.dirty and (job.pass=="Settling" or job.passes==0) then
+        if job.passes>=MAX_PASSES then return rejectListings(job,"Listings kept updating") end
+        job.verifyThrough,job.dirty,job.passes=job.dirty,nil,job.passes+1
+        job.pass,job.cursor,job.lost,job.retried="Verifying",1,{},false
+        job.message="Verifying listings."
+    elseif job.pass~="Settling" then
+        job.pass,job.sampled,delay="Settling",job.updates,SETTLE_SECONDS
+        job.message="Checking final listing count."
     else
         if #job.sweep.ids==0 then return ns.cancelScan("No usable buyouts received.") end
         if not next(job.sweep.quotes) then return rejectListings(job,"No verified variants remain") end
         job.phase="evaluating"
-        job.seen,job.lost=nil,nil
-        local accepted, message = ns.commitScan(job.sweep,job.rows,function(ok,reason)
-            if job~=scan then return end
+        local evaluating=job.sweep
+        local accepted, message = ns.commitScan(evaluating,job.rows,function(ok,reason)
+            if job~=scan or job.sweep~=evaluating then return end
             if not ok then return ns.cancelScan(reason) end
             local result=string.format("Read %d listings.",total)
             if job.sweep.skipped then
@@ -193,23 +202,39 @@ local function batch(job)
 end
 
 local function onReply()
-    if scan.phase~="reading" and scan.phase~="waiting" then return end
+    if not scan.sweep then return end
     scan.updates=scan.updates+1
-    if scan.phase=="reading" then
-        scan.verifyThrough=scan.pass=="Reading" and scan.cursor-1 or scan.total
-        if scan.pass=="Verifying" or scan.pass=="Rechecking" then
-            scan.pass,scan.cursor="Verifying",1
-            if #scan.lost>0 then scan.lost={} end
-        end
+    if scan.phase=="evaluating" then
+        local job,old=scan,scan.sweep
+        local sweep=ns.beginMarket(old.key,false,old.at)
+        sweep.native,sweep.ids,sweep.quotes,sweep.skipped=true,old.ids,old.quotes,old.skipped
+        sweep.message="Confirming listings updated during evaluation."
+        job.sweep,job.phase,job.pass=sweep,"reading","Settling"
+        job.dirty,job.sampled=job.total,job.updates
+        C_Timer.After(SETTLE_SECONDS,function() guarded(job,batch) end)
+    elseif scan.phase=="reading" then
+        scan.dirty=scan.pass=="Reading" and scan.cursor-1 or scan.total
     elseif scan.updates==1 then
         guarded(scan,batch)
     end
+end
+
+function ns.confirmListingCount(sweep)
+    if scan.sweep~=sweep or scan.phase~="evaluating" then return false end
+    local total=C_AuctionHouse.GetNumReplicateItems()
+    if not whole(total) or total~=scan.total then
+        rejectListings(scan,"Listing count changed during evaluation")
+        return false
+    end
+    return not unavailable()
 end
 
 local function start()
     if scan.sweep then return false,"Scan already in progress." end
     local reason=unavailable()
     if reason then return false,reason end
+    local check=ns.verification and ns.verification()
+    if check and check.phase=="waiting" then return false,"Finish the item check first." end
     local left=cooldown()
     if left>0 then return false,string.format("Next scan in %d:%02d.",math.floor(left/60),left%60) end
     local ah=C_AuctionHouse
@@ -226,11 +251,12 @@ local function start()
         listener:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
         events=listener
     end
+    if ns.clearVerification then ns.clearVerification() end
     local stamp, token=time(), {}
     local sweep=ns.beginMarket(MARKET,false,stamp)
     sweep.native,sweep.message=true,"Waiting for listings."
     scan={phase="waiting",message=sweep.message,sweep=sweep,token=token,
-        pass="Reading",cursor=1,updates=0,rows={},missing={},lost={},requested={},
+        pass="Reading",cursor=1,updates=0,passes=0,rows={},missing={},lost={},requested={},
         seen={ids={},counts={},buyouts={},suffixes={}}}
     -- A timeout must not retain the full result or cancel a later scan.
     C_Timer.After(TIMEOUT,function()

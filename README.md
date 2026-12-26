@@ -4,9 +4,9 @@ Goblinomics is a World of Warcraft Forever addon for comparing auction prices, f
 
 ## Install
 
-1. Download `goblinomics-v2.2.3.zip` from [Releases](https://github.com/ajsantosini/Goblinomics/releases).
-2. Extract the **ForeverGoldLab** folder into `_forever_/Interface/AddOns/`. Check that `ForeverGoldLab/ForeverGoldLab.toc` sits directly inside the AddOns directory.
-3. Start the client and enable **Goblinomics**. When upgrading an existing installation, keep the same folder name so WoW retains your history. Use `/reload` after replacing the files.
+1. Download [goblinomics-v2.3.0.zip](https://github.com/ajsantosini/Goblinomics/releases/download/v2.3.0/goblinomics-v2.3.0.zip).
+2. Extract the **ForeverGoldLab** folder into `_forever_/Interface/AddOns/`. Keep that folder name when upgrading so WoW retains your history.
+3. Restart the game and enable **Goblinomics**. Version 2.3.0 adds a file to the addon manifest.
 
 ## First scan
 
@@ -14,10 +14,19 @@ Open the auction house and wait for any other scan to finish. Click **Scan AH** 
 
 If an item variant disappears during verification, Goblinomics checks the affected rows once more using the same scan. If it still cannot verify the variant, it skips all stacks of that item. Use `/gob status` to see how many items were skipped. A confirmed change to a listing still stops the scan.
 
+## Check a price
+
+Broad scans flag potential deals. Select a watchlist item and choose **Verify** or type `/gob verify 12365` to check Dense Stone. For a craft, **Verify input** checks only the material. Confirm the output price separately. Each click or command sends one search. You can check an item during the full-scan cooldown.
+
+Only a complete check can show **Buy**. Leave other searches idle until it finishes. Listings must fit on the first page and exclude your account's auctions. If the reply is partial, check the item manually. An item check expires after 60 seconds or sooner if the listings change. A new search for that item can close the guide. Compare the price, quantity and total in the auction house before spending gold.
+
+## Commands
+
 | Command | Action |
 | --- | --- |
 | `/gob` | Toggle the dashboard |
 | `/gob scan` | Request one listing scan at the auction house |
+| `/gob verify 12365` | Check one watchlist item by ID |
 | `/gob status` | Check scan status and data sources |
 | `/gob market` | Review opportunities |
 | `/gob buy` or `/gob sell` | Open a trade planner. Optionally append an item ID |
@@ -27,6 +36,6 @@ If an item variant disappears during verification, Goblinomics checks the affect
 
 ## Data and source
 
-Goblinomics stores observations locally in WoW's `ForeverGoldLabDB` SavedVariables. It can also read completed Auctionator scans and price updates from FojjiCore. The addon does not upload your data.
+Goblinomics stores scan history locally in WoW's `ForeverGoldLabDB` SavedVariables. Item checks stay in memory. It can also read completed Auctionator scans and price updates from FojjiCore. The addon does not upload your data.
 
 The [addon folder](ForeverGoldLab/) contains the complete Lua source and manifest. The installable ZIP contains those same files. This is an independent community project.

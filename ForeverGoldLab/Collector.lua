@@ -1,7 +1,7 @@
 local _, ns = ...
 local frame = CreateFrame("Frame")
 local atrReady, fojjiReady, lastError
-local atHouse, externalScan = false, nil
+local atHouse, openedAt, externalScan = false, nil, nil
 local function guarded(label, fn, ...)
     local ok, err = pcall(fn, ...)
     if not ok then lastError = label .. ": " .. tostring(err) end
@@ -36,7 +36,20 @@ function ns.auctionOpen()
     return atHouse and (not AuctionHouseFrame or AuctionHouseFrame:IsShown())
 end
 
+local function auctionatorPending()
+    local config=Auctionator and Auctionator.Config
+    local options=config and config.Options
+    local browser=Auctionator and Auctionator.State and Auctionator.State.IncrementalScanFrameRef
+    return browser and browser.IsAutoscanReady and options and config.Get
+        and config.Get(options.AUTOSCAN) and not config.Get(options.REPLICATE_SCAN)
+        and browser:IsAutoscanReady()
+end
+
 function ns.blockedByOtherScan()
+    if openedAt and time()-openedAt<3 then
+        local ok,pending=pcall(auctionatorPending)
+        if ok and pending then return true end
+    end
     local ah=FojjiCoreNS and FojjiCoreNS.Auctions
     return (externalScan and time()-externalScan<300) or (ah and ah.Scanning and ah.Scanning()) or false
 end
@@ -106,6 +119,7 @@ local function connectAuctionator()
         end
     end
     a.EventBus:Register({ReceiveEvent = function(_, event, raw)
+        ns.clearVerification()
         externalScan=stages[event]=="Scan in progress" and time() or nil
         ns.cancelScan("Auctionator started another scan.")
         if stages[event] then ns.invalidateMarket(stages[event]) return end
@@ -133,7 +147,10 @@ local function connectFojji()
         local observedMarket = stamp > connectedAt and marketKey() or nil
         ns.save("Fojji " .. storeKey, "fojji", stamp, ns.fojjiRows(store, stamp), store.partial == stamp, observedMarket)
     end
-    ah.OnChange(function() guarded("Fojji", read) end)
+    ah.OnChange(function()
+        ns.clearVerification()
+        guarded("Fojji", read)
+    end)
     fojjiReady = true
     read()
 end
@@ -158,6 +175,8 @@ local function status(msg)
     local phase,message,left=ns.scanStatus()
     print("Native scan | "..(marketKey() or "unconfirmed market").." | "..phase.." | "..message..
         (left>0 and string.format(" | %d:%02d cooldown",math.floor(left/60),left%60) or ""))
+    local check=ns.verification()
+    if check then print("Item check | "..ns.items[check.id].." | "..check.message) end
     if phase=="idle" and ForeverGoldLabDB.lastListingWarning then
         print("Previous scan | "..ForeverGoldLabDB.lastListingWarning)
     end
@@ -232,6 +251,9 @@ frame:SetScript("OnEvent", function(_, event)
             elseif msg=="scan" then
                 local _,message=ns.requestScan()
                 print("Goblinomics: "..message)
+            elseif action=="verify" then
+                local _,message=ns.requestVerification(tonumber(id))
+                print("Goblinomics: "..message)
             elseif action=="buy" or action=="sell" then
                 if not guarded("Trade",ns.showTrade,tonumber(id),action) then print("Goblinomics: "..lastError) end
             elseif msg == "export" then
@@ -246,12 +268,13 @@ frame:SetScript("OnEvent", function(_, event)
         frame:RegisterEvent("AUCTION_HOUSE_SHOW")
         frame:RegisterEvent("AUCTION_HOUSE_CLOSED")
         atHouse=AuctionHouseFrame and AuctionHouseFrame:IsShown() or false
-        if atHouse then updateMenu() end
+        if atHouse then openedAt=time() updateMenu() end
         connect()
     elseif event == "ADDON_LOADED" then
         updateMenu()
     elseif event == "AUCTION_HOUSE_CLOSED" then
-        atHouse,externalScan=false,nil
+        atHouse,openedAt,externalScan=false,nil,nil
+        ns.clearVerification()
         updateMenu()
         ns.cancelScan("Auction house closed.")
         ns.invalidateMarket("Open the AH and scan to refresh prices.")
@@ -259,7 +282,7 @@ frame:SetScript("OnEvent", function(_, event)
         guarded("Daily history", refreshDaily)
     else
         if event=="AUCTION_HOUSE_SHOW" then
-            atHouse=true
+            atHouse,openedAt=true,time()
             if AuctionHouseFrame then
                 updateMenu()
             elseif not attachPending then

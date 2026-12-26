@@ -71,11 +71,20 @@ local function evaluate(row, history, scan, now)
     if #peaks == 0 then return "Wait", "No supply history" end
     if row.qty > 2.0 * median(peaks) then return "Pass", "Supply over twice the usual peak" end
     if row.price > row.cap then return "Pass", "Below 15% target return" end
-    if row.source ~= "listings" then return "Check", "Verify quantity at this price" end
+    if row.source ~= "verified" and row.source ~= "simulation" then
+        return "Check", "Select Verify to check current listings"
+    end
     local first = quote.levels and quote.levels[1]
     if not first or first[1] ~= row.price or not positive(first[2])
         or first[2] > row.qty or first[2] % 1 ~= 0 then
         return "Wait", "Unverified cheapest listing quantity"
+    end
+    if quote.stack then
+        if not positive(quote.stack) or quote.stack%1~=0 or quote.stack>first[2] then
+            return "Wait", "Invalid minimum stack size"
+        end
+        if quote.stack>10 then return "Pass", "Cheapest whole stack exceeds 10 units" end
+        return "Buy", "One auction at the lowest price", quote.stack
     end
     return "Buy", "Meets target at cheapest listing", math.min(10, first[2])
 end
@@ -135,7 +144,7 @@ function ns.research(markets, key, id, now)
     local nextEntry, entries = 0, 0
     for index, scan in ipairs(listings) do
         if scan.at >= nextEntry then
-            local row = {id=id,source="listings",points={}}
+            local row = {id=id,source="simulation",points={}}
             if evaluate(row, priorDays(market,scan.at),scan,scan.at) == "Buy" then
                 entries = entries + 1
                 nextEntry = scan.at + 2*DAY
@@ -162,38 +171,48 @@ local function precedes(a, b)
     return a.id < b.id
 end
 
+local function signal(id,source,history,scan,now,cash)
+    local row = {id=id, name=ns.items[id], source=source, points={}}
+    row.state, row.reason, row.units = evaluate(row, history, scan, now)
+    if row.state=="Buy" or row.state=="Check" then
+        local budget=positive(cash) and math.floor(cash/20) or 0
+        local stack=scan.rows[id].stack
+        if cash==nil then
+            row.state, row.reason, row.units = "Wait", "Cash balance unknown", nil
+        elseif (stack and math.floor(stack*row.price+0.5) or row.price)>budget then
+            row.state, row.reason, row.units = "Pass", "Exceeds 5% of cash", nil
+        elseif row.units and not stack then
+            row.units=math.min(row.units,math.floor(budget/row.price))
+        end
+    end
+    return row
+end
+
+function ns.verifiedSignal(markets,key,now,cash)
+    local check=ns.verification and ns.verification()
+    if not check or check.phase~="verified" or check.key~=key or not check.row
+        or check.at>now or now-check.at>=60 then return end
+    local scan={at=check.at,rows={[check.id]=check.row}}
+    return signal(check.id,"verified",priorDays(markets[key],now),scan,now,cash)
+end
+
 function ns.signals(markets, key, now, cash)
     local rows, history = {}, {}
-    local scan, source
+    local scan, source, verified
     if markets and type(key) == "string" and key ~= "" then
         scan, source = latestScan(markets, key)
         history = priorDays(markets[key], now)
+        verified = ns.verifiedSignal(markets,key,now,cash)
     end
-    for id, name in pairs(ns.items) do
-        local row = {id = id, name = name, source = source, points = {}}
-        row.state, row.reason, row.units = evaluate(row, history, scan, now)
-        if row.state == "Check" then
-            if cash == nil then
-                row.state, row.reason = "Wait", "Cash balance unknown"
-            elseif row.price > math.floor(cash / 20) then
-                row.state, row.reason = "Pass", "One unit exceeds 5% of cash"
-            end
-        end
-        rows[#rows + 1] = row
-    end
-    table.sort(rows, precedes)
-    local funds = positive(cash) and cash or 0
-    local perItem, remaining = math.floor(funds / 20), math.floor(funds * 0.60)
-    for _, row in ipairs(rows) do
-        if row.state ~= "Buy" then break end
-        local units = math.min(row.units, math.floor(math.min(perItem, remaining) / row.price))
-        if units > 0 then
-            row.units = units
-            remaining = remaining - math.ceil(units * row.price)
-        elseif cash == nil then
-            row.state, row.reason, row.units = "Wait", "Cash balance unknown", nil
+    for id in pairs(ns.items) do
+        if verified and verified.id==id then
+            rows[#rows+1]=verified
+        elseif scan and ns.quoteRetired(key,id,scan.at) then
+            local row=signal(id,nil,history,nil,now,cash)
+            row.reason="Scan price superseded. Verify again for a current price."
+            rows[#rows+1]=row
         else
-            row.state, row.reason, row.units = "Pass", "Exceeds spending limit", nil
+            rows[#rows+1]=signal(id,source,history,scan,now,cash)
         end
     end
     table.sort(rows, precedes)
